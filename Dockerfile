@@ -1,2 +1,6 @@
-FROM nginx:1.27-alpine
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+FROM node:22-alpine
+WORKDIR /app
+COPY *.js shop.txt ./
+USER node
+EXPOSE 3000
+CMD ["node","bot.js"]
