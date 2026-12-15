@@ -26,6 +26,7 @@ function toText(data) {
 async function getShopInfo() {
   const url = process.env.SYNC_URL, key = process.env.SYNC_KEY;
   if (!url || !key) return '';
+    if (!url.startsWith('https://')) return '';
   if (Date.now() - cached.at < REFRESH_MS) return cached.text;
   cached.at = Date.now(); // در صورت خطا هم تا یک دقیقه دوباره تلاش نمی‌کند
   try {
