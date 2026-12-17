@@ -15,6 +15,8 @@ const config = {
   syncKey: env.SYNC_KEY,
   productsUrl: env.PRODUCTS_URL || (env.SYNC_URL || '').replace(/shop-sync\/?$/, 'shop-products'),
   ordersUrl: env.ORDERS_URL || (env.PRODUCTS_URL || '').replace(/shop-products\/?$/, 'shop-orders'),
+  knowledgeUrl: env.KNOWLEDGE_URL || (env.PRODUCTS_URL || env.SYNC_URL || '').replace(/shop-(products|sync)\/?$/, 'shop-knowledge'),
+  adminApiKey: String(env.ADMIN_API_KEY || '').trim(),
   adminIds: ids(env.ADMIN_IDS),
   channelIds: ids(env.CHANNEL_IDS),
   port: Number(env.PORT) || 3000,
@@ -25,7 +27,7 @@ const config = {
   maxChats: 500,
 };
 
-config.redact = text => [config.token, config.geminiKey, config.syncKey]
+config.redact = text => [config.token, config.geminiKey, config.syncKey, config.adminApiKey]
   .filter(Boolean)
   .reduce((out, secret) => out.split(secret).join('***'), String(text));
 
@@ -156,6 +158,7 @@ const fs = require('fs');
 const path = require('path');
 const config = require('./config');
 const store = require('./store');
+const { knowledgeText } = require('./knowledge');
 const { getShopInfo } = require('./snapshot');
 
 const base = fs.readFileSync(path.join(__dirname, 'shop.txt'), 'utf8');
@@ -176,8 +179,8 @@ async function call(body) {
 }
 
 async function generate(contents) {
-  const [app, bale] = await Promise.all([getShopInfo(), store.productsText()]);
-  const system = [base, app, bale].filter(Boolean).join('\n\n');
+  const [app, bale, taught] = await Promise.all([getShopInfo(), store.productsText(), knowledgeText()]);
+  const system = [base, app, bale, taught].filter(Boolean).join('\n\n');
   return call({ systemInstruction: { parts: [{ text: system }] }, contents });
 }
 
@@ -476,6 +479,127 @@ async function handleCallback(cb) {
 
 module.exports = { handle, handleCallback, normalizePhone, matchProduct };
 };
+__mods['knowledge'] = (module, exports, require) => {
+// آموزش‌هایی که اپ بازویار می‌فرستد (ذخیرهٔ دائمی از طریق تابع shop-knowledge)
+const config = require('./config');
+let cache = { rows: [], at: 0 };
+const enabled = () => config.knowledgeUrl.startsWith('https://') && config.knowledgeUrl.endsWith('shop-knowledge') && Boolean(config.syncKey);
+
+async function request(query = '', body) {
+  if (!enabled()) throw new Error('Knowledge: not configured');
+  const res = await fetch(config.knowledgeUrl + query, {
+    method: body ? 'POST' : 'GET',
+    body: body && JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'x-sync-key': config.syncKey },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`Knowledge ${res.status}`);
+  return res.json();
+}
+
+async function list() {
+  const rows = await request();
+  if (!Array.isArray(rows)) throw new Error('Knowledge: bad response');
+  return rows;
+}
+async function put(id, item) { await request('', { action: 'put', id, item }); cache.at = 0; }
+async function remove(id) { await request('', { action: 'delete', id }); cache.at = 0; }
+const stats = () => request('?stats=1');
+
+async function knowledgeText() {
+  if (!enabled()) return '';
+  if (Date.now() - cache.at >= 60000) {
+    try { cache.rows = await list(); } catch (e) { console.error(config.redact(e.message)); }
+    cache.at = Date.now();
+  }
+  const lines = cache.rows.filter(r => r.active)
+    .map(r => `- ${r.title}: ${r.content}${r.price ? ` | قیمت: ${r.price} تومان` : ''}`);
+  return lines.length ? `آموزش‌های مدیر فروشگاه:\n${lines.join('\n')}`.slice(0, 30000) : '';
+}
+
+module.exports = { enabled, list, put, remove, stats, knowledgeText };
+};
+__mods['api'] = (module, exports, require) => {
+// API اپ بازویار. همهٔ مسیرها کلید مدیر (ADMIN_API_KEY) می‌خواهند.
+const crypto = require('crypto');
+const config = require('./config');
+const knowledge = require('./knowledge');
+
+const hash = t => crypto.createHash('sha256').update(t).digest();
+const STATUS_FA = { new: 'جدید', confirmed: 'تأیید شد', shipped: 'ارسال شد', cancelled: 'لغو شد' };
+let fails = { count: 0, at: 0 };
+
+function send(res, code, body) {
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+async function readJson(req) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > 100000) throw Object.assign(new Error('too large'), { code: 413 });
+    chunks.push(c);
+  }
+  try {
+    const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (data && typeof data === 'object') return data;
+  } catch (e) { /* پاسخ 400 در ادامه */ }
+  throw Object.assign(new Error('bad json'), { code: 400 });
+}
+
+async function orders() {
+  const res = await fetch(config.ordersUrl, { headers: { 'x-sync-key': config.syncKey }, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`Orders ${res.status}`);
+  return (await res.json()).map(o => ({
+    id: String(o.id), orderCode: String(o.id), customerName: o.customer_name,
+    productTitle: o.items, status: STATUS_FA[o.status] || o.status, createdAt: o.created_at, note: o.note || '',
+  }));
+}
+
+async function route(req, res) {
+  const path = req.url.split('?')[0].replace(/\/+$/, '');
+  if (!path.startsWith('/api/')) return res.end('ok');
+  if (config.adminApiKey.length < 24) return send(res, 503, { ok: false, error: 'ADMIN_API_KEY is not set (min 24 chars)' });
+  const given = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+  if (!crypto.timingSafeEqual(hash(given), hash(config.adminApiKey))) {
+    if (Date.now() - fails.at > 60000) fails = { count: 0, at: Date.now() };
+    return send(res, ++fails.count > 20 ? 429 : 401, { ok: false, error: 'unauthorized' });
+  }
+  try {
+    const item = path.match(/^\/api\/knowledge\/([^/]{1,300})$/);
+    if (req.method === 'GET' && path === '/api/health') {
+      await knowledge.list(); // اگر ذخیره‌سازی کار نکند، «موفق» نشان داده نشود
+      return send(res, 200, { ok: true, status: 'ok', version: '2' });
+    }
+    if (req.method === 'GET' && path === '/api/knowledge') {
+      const rows = await knowledge.list();
+      return send(res, 200, { ok: true, items: rows.map(({ updated_at, ...r }) => ({ ...r, updatedAt: updated_at })) });
+    }
+    if (item && (req.method === 'PUT' || req.method === 'DELETE')) {
+      let id;
+      try { id = decodeURIComponent(item[1]).trim(); } catch (e) { id = ''; }
+      if (!id || id.length > 100) return send(res, 400, { ok: false, error: 'bad id' });
+      if (req.method === 'DELETE') await knowledge.remove(id);
+      else {
+        const data = await readJson(req);
+        if (!String(data.title || '').trim() && !String(data.content || '').trim()) return send(res, 400, { ok: false, error: 'empty item' });
+        await knowledge.put(id, data);
+      }
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && path === '/api/orders') return send(res, 200, { ok: true, orders: await orders() });
+    if (req.method === 'GET' && path === '/api/stats') return send(res, 200, { ok: true, ...(await knowledge.stats()), botRunning: true });
+    return send(res, 404, { ok: false, error: 'not found' });
+  } catch (e) {
+    console.error(config.redact(e.message));
+    return send(res, e.code === 400 || e.code === 413 ? e.code : 502, { ok: false, error: 'request failed' });
+  }
+}
+
+module.exports = { route };
+};
 __mods['bot'] = (module, exports, require) => {
 const http = require('http');
 const config = require('./config');
@@ -526,7 +650,7 @@ async function handleUpdate(u) {
 }
 
 async function main() {
-  http.createServer((req, res) => res.end('ok')).listen(config.port);
+  http.createServer((req, res) => require('./api').route(req, res).catch(log)).listen(config.port);
   if (!config.token || !config.geminiKey) return log('BALE_TOKEN or GEMINI_API_KEY is missing');
   console.log('bot started');
   let offset = 0;
