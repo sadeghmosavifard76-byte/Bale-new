@@ -14,6 +14,7 @@ const config = {
   syncUrl: env.SYNC_URL || '',
   syncKey: env.SYNC_KEY,
   productsUrl: env.PRODUCTS_URL || (env.SYNC_URL || '').replace(/shop-sync\/?$/, 'shop-products'),
+  ordersUrl: env.ORDERS_URL || (env.PRODUCTS_URL || '').replace(/shop-products\/?$/, 'shop-orders'),
   adminIds: ids(env.ADMIN_IDS),
   channelIds: ids(env.CHANNEL_IDS),
   port: Number(env.PORT) || 3000,
@@ -239,10 +240,15 @@ async function startIntake(adminId, text, source) {
 async function decide(adminId, code, approve) {
   const item = pending.get(code);
   if (!item || item.admin !== adminId || item.expires < Date.now()) return bale.sendMessage(adminId, 'این درخواست منقضی شده است.');
-  pending.delete(code);
-  if (!approve) return bale.sendMessage(adminId, 'لغو شد.');
-  const saved = await store.add(item.product, adminId, item.source);
-  return bale.sendMessage(adminId, `ثبت شد (شمارهٔ ${saved.id}).`);
+  if (!approve) { pending.delete(code); return bale.sendMessage(adminId, 'لغو شد.'); }
+  try {
+    const saved = await store.add(item.product, adminId, item.source);
+    pending.delete(code);
+    return bale.sendMessage(adminId, `ثبت شد (شمارهٔ ${saved.id}).`);
+  } catch (e) {
+    console.error(config.redact(e.message || e));
+    return bale.sendMessage(adminId, 'ذخیره نشد (خطای ذخیره‌ساز). پیش‌نمایش هنوز فعال است؛ بعد از رفع مشکل دوباره «تأیید» را بزنید.');
+  }
 }
 
 function latestFor(adminId) {
@@ -296,73 +302,161 @@ async function handleCallback(cb) {
 module.exports = { handleAdmin, handleChannelPost, handleCallback, intakeText, isAdmin };
 
 };
-__mods['bot'] = (module, exports, require) => {
-const http = require('http');
+__mods['orders'] = (module, exports, require) => {
+// ثبت سفارش مشتری (گام‌به‌گام، بدون هوش مصنوعی) و مدیریت وضعیت توسط مدیر
 const config = require('./config');
 const bale = require('./bale');
-const { generate } = require('./gemini');
-const admin = require('./admin');
-
-const chats = new Map();
-const FALLBACK = 'پیام شما رسید. همکار ما به‌زودی پاسخ می‌دهد.';
+const store = require('./store');
 const log = e => console.error(config.redact(e.message || e));
 
-function chatState(id) {
-  const state = chats.get(id) || { history: [], times: [] };
-  chats.delete(id);
-  chats.set(id, state);
-  if (chats.size > config.maxChats) chats.delete(chats.keys().next().value);
-  return state;
+const sessions = new Map(); // chatId -> { step, data, expires }
+const TTL = 20 * 60000;
+const STATUS_FA = { new: 'جدید', confirmed: 'تأیید شد', shipped: 'ارسال شد', cancelled: 'لغو شد' };
+const CUSTOMER_MSG = {
+  confirmed: n => `سفارش شمارهٔ ${n} تأیید شد و در حال آماده‌سازی است.`,
+  shipped: (n, t) => `سفارش شمارهٔ ${n} ارسال شد.${t ? `\nکد رهگیری: ${t}` : ''}`,
+  cancelled: n => `سفارش شمارهٔ ${n} لغو شد. برای هماهنگی با همکار ما در ارتباط باشید.`,
+};
+const isAdmin = id => config.adminIds.has(id);
+
+const digits = t => String(t || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+function normalizePhone(t) {
+  let p = digits(t).replace(/[\s\-()]/g, '');
+  p = p.replace(/^\+98/, '0').replace(/^0098/, '0').replace(/^98(?=9\d{9}$)/, '0');
+  return /^09\d{9}$/.test(p) ? p : '';
 }
 
-async function handleCustomer(message) {
-  if (!message?.text || message.chat.type !== 'private') return;
-  const id = message.chat.id;
-  if (message.text === '/myid') return bale.sendMessage(id, `شناسهٔ شما: ${message.from?.id}`);
-  const state = chatState(id);
-  const now = Date.now();
-  state.times = state.times.filter(t => now - t < 60000);
-  if (state.times.length >= config.maxPerMinute) return;
-  state.times.push(now);
-  if (message.text.length > config.maxInput) return bale.sendMessage(id, 'پیام خیلی طولانی است. لطفاً کوتاه‌تر بنویسید.');
-  const turns = [...state.history, { role: 'user', parts: [{ text: message.text }] }];
-  let reply = FALLBACK;
+async function call(options = {}) {
+  const res = await fetch(config.ordersUrl, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', 'x-sync-key': config.syncKey },
+    signal: AbortSignal.timeout(15000),
+  });
+  const raw = await res.text();
+  if (!res.ok) { const e = new Error(`Orders ${res.status}: ${raw.slice(0, 150)}`); e.status = res.status; throw e; }
+  return raw ? JSON.parse(raw) : null;
+}
+const post = body => call({ method: 'POST', body: JSON.stringify(body) });
+const enabled = () => config.ordersUrl.startsWith('https://') && Boolean(config.syncKey);
+
+const confirmKeyboard = { inline_keyboard: [[{ text: 'تأیید سفارش', callback_data: 'ord:yes' }, { text: 'لغو', callback_data: 'ord:no' }]] };
+const summary = d => `خلاصهٔ سفارش:\nکالا: ${d.items}\nنام: ${d.customer_name}\nتلفن: ${d.phone}\nآدرس: ${d.address}\n\nثبت شود؟ (تأیید / لغو)`;
+
+function matchProduct(text, products) {
+  const t = text.replace(/\s+/g, ' ').trim();
+  return products.find(p => p.name && (t.includes(p.name) || p.name.includes(t))) || null;
+}
+
+const STEPS = {
+  items: { ask: 'کدام محصول را می‌خواهید؟ نام محصول را بنویسید.' },
+  details: { ask: 'رنگ، سایز و تعداد را بنویسید.' },
+  name: { ask: 'نام و نام خانوادگی شما؟' },
+  phone: { ask: 'شمارهٔ موبایل شما؟ (مثل 09123456789)' },
+  address: { ask: 'آدرس کامل برای ارسال را بنویسید.' },
+};
+const ORDER = ['items', 'details', 'name', 'phone', 'address'];
+
+function begin(chatId) {
+  sessions.set(chatId, { step: 'items', data: {}, expires: Date.now() + TTL });
+  return bale.sendMessage(chatId, `برای ثبت سفارش چند سؤال کوتاه می‌پرسم. هر زمان خواستید بنویسید «لغو».\n\n${STEPS.items.ask}`);
+}
+
+async function submit(chatId, userId, s) {
+  const d = s.data;
   try {
-    reply = await generate(turns);
-    state.history = [...turns, { role: 'model', parts: [{ text: reply }] }].slice(-config.historyTurns);
-  } catch (e) { log(e); }
-  await bale.sendMessage(id, reply);
-}
-
-async function handleUpdate(u) {
-  if (u.callback_query) return admin.handleCallback(u.callback_query);
-  if (u.channel_post) return admin.handleChannelPost(u.channel_post);
-  const m = u.message;
-  if (!m) return;
-  if (await admin.handleAdmin(m)) return;
-  return handleCustomer(m);
-}
-
-async function main() {
-  http.createServer((req, res) => res.end('ok')).listen(config.port);
-  if (!config.token || !config.geminiKey) return log('BALE_TOKEN or GEMINI_API_KEY is missing');
-  console.log('bot started');
-  let offset = 0;
-  for (;;) {
-    try {
-      for (const u of await bale.getUpdates(offset)) {
-        offset = u.update_id + 1;
-        await handleUpdate(u).catch(log);
-      }
-    } catch (e) {
-      log(e);
-      await new Promise(r => setTimeout(r, 5000));
-    }
+    const saved = await post({ action: 'add', order: { chat_id: chatId, customer_name: d.customer_name, phone: d.phone, address: d.address, items: d.items } });
+    const order = Array.isArray(saved) ? saved[0] : saved;
+    sessions.delete(chatId);
+    await bale.sendMessage(chatId, `سفارش شما با شمارهٔ ${order.id} ثبت شد. همکار ما برای تأیید نهایی و قیمت با شما تماس می‌گیرد.`);
+    const text = `سفارش جدید شمارهٔ ${order.id}\nکالا: ${d.items}\nنام: ${d.customer_name}\nتلفن: ${d.phone}\nآدرس: ${d.address}`;
+    const keyboard = { inline_keyboard: [[
+      { text: 'تأیید', callback_data: `ord:st:${order.id}:confirmed` },
+      { text: 'ارسال شد', callback_data: `ord:st:${order.id}:shipped` },
+      { text: 'لغو', callback_data: `ord:st:${order.id}:cancelled` },
+    ]] };
+    for (const adminId of config.adminIds) await bale.sendMessage(adminId, text, { reply_markup: keyboard }).catch(log);
+  } catch (e) {
+    log(e);
+    await bale.sendMessage(chatId, e.status === 429
+      ? 'تعداد سفارش‌های امروز شما به سقف رسیده است. لطفاً فردا دوباره تلاش کنید یا با همکار ما صحبت کنید.'
+      : 'ثبت سفارش انجام نشد. لطفاً چند دقیقه بعد دوباره تلاش کنید. اطلاعات شما حفظ شده است.');
   }
 }
 
-main();
+async function advance(chatId, userId, text) {
+  const s = sessions.get(chatId);
+  const t = text.trim();
+  if (/^(لغو|انصراف)$/.test(t) || t === '/cancel') { sessions.delete(chatId); return bale.sendMessage(chatId, 'سفارش لغو شد.'); }
+  if (s.step === 'confirm') {
+    if (/^(تأیید|تایید|بله)$/.test(t)) return submit(chatId, userId, s);
+    return bale.sendMessage(chatId, 'برای ثبت بنویسید «تأیید»، برای انصراف «لغو».');
+  }
+  if (t.length > 300) return bale.sendMessage(chatId, 'متن خیلی طولانی است. کوتاه‌تر بنویسید.');
+  if (s.step === 'phone') {
+    const phone = normalizePhone(t);
+    if (!phone) return bale.sendMessage(chatId, 'شمارهٔ موبایل درست نیست. مثل 09123456789 بنویسید.');
+    s.data.phone = phone;
+  } else if (s.step === 'items') {
+    const products = await store.list().catch(() => []);
+    const p = matchProduct(t, products);
+    s.data.items = p ? p.name : t;
+    s.matched = p;
+  } else if (s.step === 'details') {
+    s.data.items = `${s.data.items} (${t})`;
+  } else if (s.step === 'name') s.data.customer_name = t.slice(0, 80);
+  else if (s.step === 'address') s.data.address = t.slice(0, 400);
 
+  s.expires = Date.now() + TTL;
+  const next = ORDER[ORDER.indexOf(s.step) + 1];
+  if (!next) {
+    s.step = 'confirm';
+    return bale.sendMessage(chatId, summary(s.data), { reply_markup: confirmKeyboard });
+  }
+  s.step = next;
+  const note = (s.matched && next === 'details') ? `«${s.matched.name}» موجود است.${s.matched.price ? ` قیمت: ${s.matched.price}.` : ''}\n` : '';
+  s.matched = null;
+  return bale.sendMessage(chatId, `${note}${STEPS[next].ask}`);
+}
 
-};
-__req('./bot');
+async function setStatus(adminId, id, status, tracking) {
+  const rows = await post({ action: 'status', id, status, tracking });
+  const order = Array.isArray(rows) ? rows[0] : rows;
+  if (!order) return bale.sendMessage(adminId, 'سفارشی با این شماره پیدا نشد.');
+  await bale.sendMessage(adminId, `سفارش ${id}: ${STATUS_FA[status]}`);
+  const msg = CUSTOMER_MSG[status];
+  if (msg) await bale.sendMessage(order.chat_id, msg(id, order.tracking)).catch(log);
+}
+
+async function handleAdminCommand(m) {
+  const adminId = m.from?.id;
+  const text = (m.text || '').trim();
+  if (text === '/orders') {
+    const rows = await call({ method: 'GET' });
+    const list = (rows || []).filter(o => o.status === 'new' || o.status === 'confirmed').slice(0, 10);
+    await bale.sendMessage(adminId, list.length ? list.map(o => `${o.id}. [${STATUS_FA[o.status]}] ${o.customer_name} - ${o.phone}\n${o.items}`).join('\n\n') : 'سفارش باز وجود ندارد.');
+    return true;
+  }
+  const st = text.match(/^\/status\s+(\d+)\s+(confirmed|shipped|cancelled)(?:\s+(.{1,60}))?$/);
+  if (st) { await setStatus(adminId, Number(st[1]), st[2], st[3]); return true; }
+  return false;
+}
+
+// برمی‌گرداند true اگر پیام مربوط به سفارش بود
+async function handle(m) {
+  if (!m?.text || m.chat.type !== 'private') return false;
+  const chatId = m.chat.id, userId = m.from?.id;
+  if (isAdmin(userId) && /^\/(orders|status)\b/.test(m.text.trim())) {
+    if (!enabled()) { await bale.sendMessage(chatId, 'بخش سفارش‌ها هنوز تنظیم نشده است.'); return true; }
+    try { return await handleAdminCommand(m); } catch (e) { log(e); await bale.sendMessage(chatId, 'خطا در دسترسی به سفارش‌ها.'); return true; }
+  }
+  const s = sessions.get(chatId);
+  if (s && s.expires < Date.now()) sessions.delete(chatId);
+  if (sessions.has(chatId)) { await advance(chatId, userId, m.text).catch(log); return true; }
+  if (/^(\/order|ثبت سفارش|سفارش می‌دهم|میخوام سفارش بدم|می‌خوام سفارش بدم)$/.test(m.text.trim())) {
+    if (!enabled()) { await bale.sendMessage(chatId, 'ثبت سفارش در این ربات هنوز فعال نیست. لطفاً به پشتیبان پیام بدهید.'); return true; }
+    await begin(chatId); return true;
+  }
+  return false;
+}
+
+asyn
