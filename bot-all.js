@@ -36,8 +36,99 @@ config.redact = text => [config.token, config.geminiKey, config.syncKey, config.
 module.exports = config;
 
 };
+__mods['metrics'] = (module, exports, require) => {
+// ناظر عملکرد: شمارنده‌ها، سلامت وابستگی‌ها (بله، Gemini، ذخیره‌ساز)، آخرین خطاها و هشدار به مدیر
+const config = require('./config');
+
+const startedAt = Date.now();
+const buckets = new Map(); // ساعت -> { name: count }
+const errors = [];
+const deps = {};
+const app = { lastSyncAt: 0, lastPullAt: 0, pushes: [], conflicts: [] };
+const last = {};
+const THRESHOLD = { bale: 8, gemini: 5, cloud: 5 };
+const LABEL = { bale: 'اتصال بله', gemini: 'هوش مصنوعی (Gemini)', cloud: 'ذخیره‌ساز داده' };
+const hourKey = () => Math.floor(Date.now() / 3600000);
+
+function prune() {
+  const min = hourKey() - 25;
+  for (const k of buckets.keys()) if (k < min) buckets.delete(k);
+  const cut = Date.now() - 25 * 3600000;
+  for (const list of [app.pushes, app.conflicts]) while (list.length && list[0].at < cut) list.shift();
+}
+function inc(name, n = 1) {
+  const b = buckets.get(hourKey()) || {};
+  b[name] = (b[name] || 0) + n;
+  buckets.set(hourKey(), b);
+  last[name] = Date.now();
+}
+function total(name, hours = 24) {
+  prune();
+  let sum = 0;
+  for (const [k, b] of buckets) if (k > hourKey() - hours) sum += b[name] || 0;
+  return sum;
+}
+function error(area, err) {
+  const message = config.redact(String(err?.message || err)).slice(0, 300);
+  errors.push({ at: new Date().toISOString(), area, message });
+  if (errors.length > 40) errors.shift();
+}
+const dep = name => (deps[name] = deps[name] || { status: 'unknown', lastOkAt: 0, lastErrorAt: 0, lastError: '', streak: 0, alertedAt: 0, down: false });
+
+async function alert(text) {
+  try {
+    const bale = require('./bale');
+    for (const id of config.adminIds) await bale.sendMessage(id, text).catch(() => {});
+  } catch (e) { /* هشدار نباید خودش خطا بسازد */ }
+}
+function ok(name) {
+  const d = dep(name);
+  d.status = 'ok'; d.lastOkAt = Date.now(); 
+  if (d.down) { d.down = false; d.alertedAt = 0; if (name !== 'bale') alert(`✅ ${LABEL[name]} دوباره سالم شد.`); }
+  d.streak = 0;
+}
+function fail(name, err) {
+  const d = dep(name);
+  d.status = 'error'; d.lastErrorAt = Date.now(); d.lastError = config.redact(String(err?.message || err)).slice(0, 200); d.streak++;
+  error(name, err);
+  if (d.streak >= (THRESHOLD[name] || 5) && Date.now() - d.alertedAt > 3600000 && name !== 'bale') {
+    d.alertedAt = Date.now(); d.down = true;
+    alert(`⚠️ ${LABEL[name]} چند بار پشت سر هم خطا داده است.\nآخرین خطا: ${d.lastError}`);
+  } else if (d.streak >= THRESHOLD.bale && name === 'bale') d.down = true;
+}
+function appSync(kind, conflicts = 0, ops = 0) {
+  const now = Date.now();
+  if (kind === 'push') { app.lastSyncAt = now; app.pushes.push({ at: now, ops }); if (conflicts) app.conflicts.push({ at: now, n: conflicts }); }
+  else app.lastPullAt = now;
+}
+const iso = t => (t ? new Date(t).toISOString() : null);
+
+function overview(extra) {
+  prune();
+  const d = {};
+  for (const n of ['bale', 'gemini', 'cloud']) { const x = dep(n); d[n] = { status: x.status, lastOkAt: iso(x.lastOkAt), lastErrorAt: iso(x.lastErrorAt), lastError: x.lastError }; }
+  return {
+    server: { startedAt: iso(startedAt), uptimeSec: Math.floor((Date.now() - startedAt) / 1000), node: process.version, memoryMb: Math.round(process.memoryUsage().rss / 1048576), ...extra },
+    deps: d,
+    activity: { last24h: Object.fromEntries(['messagesIn', 'messagesOut', 'aiReplies', 'aiFailures', 'ruleReplies', 'voiceReplies', 'voiceFailures', 'photos', 'orders', 'followups', 'broadcasts'].map(n => [n, total(n)])), lastCustomerMessageAt: iso(last.messagesIn) },
+    app: { lastSyncAt: iso(app.lastSyncAt), lastPullAt: iso(app.lastPullAt), pushes24h: app.pushes.length, conflicts24h: app.conflicts.reduce((s, c) => s + c.n, 0) },
+    errors: errors.slice(-30).reverse(),
+  };
+}
+const ago = t => { if (!t) return 'هیچ‌وقت'; const m = Math.round((Date.now() - new Date(t).getTime()) / 60000); return m < 1 ? 'لحظاتی پیش' : m < 60 ? `${m} دقیقه پیش` : `${Math.round(m / 60)} ساعت پیش`; };
+function summaryText(extra) {
+  const o = overview(extra), a = o.activity.last24h, fa = s => ({ ok: '✅ سالم', error: '❌ خطا', unknown: '❔ نامشخص' }[s]);
+  return [`وضعیت سرور (۲۴ ساعت اخیر)`, `بله: ${fa(o.deps.bale.status)} | Gemini: ${fa(o.deps.gemini.status)} | ذخیره‌ساز: ${fa(o.deps.cloud.status)}`,
+    `پیام دریافتی: ${a.messagesIn} | پاسخ: ${a.messagesOut} | خطای هوش مصنوعی: ${a.aiFailures}`, `سفارش جدید: ${a.orders} | ویس: ${a.voiceReplies}`,
+    `آخرین همگام‌سازی اپ: ${ago(o.app.lastSyncAt)}`, `آخرین پیام مشتری: ${ago(o.activity.lastCustomerMessageAt)}`, o.errors[0] ? `آخرین خطا: ${o.errors[0].area} — ${o.errors[0].message.slice(0, 120)}` : 'خطایی ثبت نشده است.'].join('\n');
+}
+
+module.exports = { inc, ok, fail, error, appSync, overview, summaryText, dep };
+
+};
 __mods['bale'] = (module, exports, require) => {
 const config = require('./config');
+const metrics = require('./metrics');
 const API = () => `https://tapi.bale.ai/bot${config.token}`;
 
 async function parse(res, method) {
@@ -46,11 +137,15 @@ async function parse(res, method) {
   return data.result;
 }
 async function call(method, body) {
-  const res = await fetch(`${API()}/${method}`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(60000),
-  });
-  return parse(res, method);
+  try {
+    const res = await fetch(`${API()}/${method}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(60000),
+    });
+    const out = await parse(res, method);
+    metrics.ok('bale');
+    return out;
+  } catch (e) { metrics.fail('bale', e); throw e; }
 }
 async function upload(method, fields, fileField, buf, filename, mime) {
   const form = new FormData();
@@ -61,6 +156,7 @@ async function upload(method, fields, fileField, buf, filename, mime) {
 }
 
 module.exports = {
+  getMe: () => call('getMe', {}),
   getUpdates: offset => call('getUpdates', { offset, timeout: 30 }),
   sendMessage: (chatId, text, extra = {}) => call('sendMessage', { chat_id: chatId, text: String(text).slice(0, 4000), ...extra }),
   answerCallback: id => call('answerCallbackQuery', { callback_query_id: id }),
@@ -84,6 +180,7 @@ __mods['cloud'] = (module, exports, require) => {
 // ذخیرهٔ مشترک اپ و سرور (تابع bot-data در Supabase)
 const crypto = require('crypto');
 const config = require('./config');
+const metrics = require('./metrics');
 
 const enabled = () => config.botDataUrl.startsWith('https://') && config.botDataUrl.endsWith('bot-data') && Boolean(config.syncKey);
 const uuid = () => crypto.randomUUID();
@@ -93,13 +190,17 @@ function detId(text) {
 }
 async function post(body, ms = 20000) {
   if (!enabled()) throw new Error('Cloud: not configured');
-  const res = await fetch(config.botDataUrl, {
-    method: 'POST', body: JSON.stringify(body),
-    headers: { 'Content-Type': 'application/json', 'x-sync-key': config.syncKey },
-    signal: AbortSignal.timeout(ms),
-  });
-  if (!res.ok) throw new Error(`Cloud ${res.status}`);
-  return res.json();
+  try {
+    const res = await fetch(config.botDataUrl, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', 'x-sync-key': config.syncKey },
+      signal: AbortSignal.timeout(ms),
+    });
+    if (!res.ok) throw new Error(`Cloud ${res.status}`);
+    const out = await res.json();
+    metrics.ok('cloud');
+    return out;
+  } catch (e) { metrics.fail('cloud', e); throw e; }
 }
 
 const cache = new Map();
@@ -430,8 +531,12 @@ module.exports = { recent: new Map(), settings, voiceSettings, paymentConfig, al
 __mods['gemini'] = (module, exports, require) => {
 const config = require('./config');
 const brain = require('./brain');
+const metrics = require('./metrics');
 
 async function call(body, model = config.model) {
+  try { const out = await callRaw(body, model); metrics.ok('gemini'); return out; } catch (e) { metrics.fail('gemini', e); throw e; }
+}
+async function callRaw(body, model) {
   const res = await fetch(`${config.geminiBase}/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': config.geminiKey },
@@ -539,6 +644,7 @@ const cloud = require('./cloud');
 const bale = require('./bale');
 const brain = require('./brain');
 const gemini = require('./gemini');
+const metrics = require('./metrics');
 const log = e => console.error(config.redact(e.message || e));
 
 const RANK = { LOST_OR_COLD: -1, NEW_LEAD: 0, NEEDS_DISCOVERY: 1, PRODUCT_INTEREST: 2, ORDER_INTAKE: 3, AWAITING_PAYMENT: 4, PAID_CUSTOMER: 5 };
@@ -623,6 +729,7 @@ async function followupTick() {
           `مشتری به این محصول علاقه نشان داده و پاسخی نداده: ${d.productContext || 'محصولات چرمی'}. پیام قبلی ما: ${d.lastSentText || '-'}`);
       } catch (e) { text = `سلام، اگر دربارهٔ ${d.productContext || 'محصولات'} سؤالی دارید خوشحال می‌شویم کمک کنیم.`; }
       await bale.sendMessage(d.chatId, text);
+      metrics.inc('followups');
       const sent = (Number(d.sentCount) || 0) + 1;
       const done = sent >= max || sent >= intervals.length + 1;
       await cloud.put('followups', f.id, { ...d, sentCount: sent, stepIndex: sent, lastSentText: text, lastBotReplyEpochMs: Date.now(),
@@ -646,6 +753,8 @@ const store = require('./store');
 const cloud = require('./cloud');
 const brain = require('./brain');
 const { extract } = require('./gemini');
+const metrics = require('./metrics');
+const voice = require('./voice');
 const log = e => console.error(config.redact(e.message || e));
 
 const pending = new Map(); // کد -> { admin, product, source, expires }
@@ -760,8 +869,12 @@ async function handleAdmin(m) {
     await bale.sendMessage(id, 'آموزش حذف شد.');
     return true;
   }
+  if (text === '/status') {
+    await bale.sendMessage(id, metrics.summaryText({ botRunning: config.runtime.running && !config.runtime.paused, ffmpeg: voice.available() }));
+    return true;
+  }
   if (text === '/help') {
-    await bale.sendMessage(id, 'افزودن محصول: پیام را فوروارد کنید یا بنویسید «افزودن: ...»\nآموزش به ربات: «آموزش: ...»\n/products فهرست محصولات و /remove شماره\n/lessons فهرست آموزش‌ها و /unlearn شماره\n/orders و /status');
+    await bale.sendMessage(id, 'افزودن محصول: پیام را فوروارد کنید یا بنویسید «افزودن: ...»\nآموزش به ربات: «آموزش: ...»\n/products فهرست محصولات و /remove شماره\n/lessons فهرست آموزش‌ها و /unlearn شماره\n/status وضعیت سرور');
     return true;
   }
   if (/^(تأیید|تایید|بله)$/.test(text) || /^(لغو|خیر)$/.test(text)) {
@@ -821,6 +934,7 @@ __mods['orders'] = (module, exports, require) => {
 const config = require('./config');
 const bale = require('./bale');
 const store = require('./store');
+const metrics = require('./metrics');
 const cloud = require('./cloud');
 const brain = require('./brain');
 const crm = require('./crm');
@@ -886,6 +1000,7 @@ async function begin(chatId, prefill) {
 
 const STATUS_NEW = { confirmed: 'CONFIRMED_AWAITING_PAYMENT', shipped: 'SHIPPED', cancelled: 'CANCELLED' };
 async function recordOrder(chatId, order, d, s) {
+  metrics.inc('orders');
   if (!cloud.enabled()) return;
   const prod = s.productRef, unit = Number(prod?.price) || 0;
   const cust = await crm.findCustomer(chatId);
@@ -1037,6 +1152,7 @@ const bale = require('./bale');
 const brain = require('./brain');
 const voice = require('./voice');
 const crm = require('./crm');
+const metrics = require('./metrics');
 
 const hash = t => crypto.createHash('sha256').update(t).digest();
 const STATUS_FA = { new: 'جدید', confirmed: 'تأیید شد', shipped: 'ارسال شد', cancelled: 'لغو شد' };
@@ -1071,7 +1187,27 @@ async function readFile(req) {
   return { buf, mime };
 }
 
-const features = () => (cloud.enabled() ? ['sync', 'media', 'send', 'broadcast', ...(voice.available() ? ['voice'] : [])] : []);
+const features = () => (cloud.enabled() ? ['sync', 'media', 'send', 'broadcast', 'monitor', ...(voice.available() ? ['voice'] : [])] : []);
+const serverInfo = async () => ({ version: '4', botRunning: Boolean(config.runtime.running && !config.runtime.paused), paused: config.runtime.paused, responderMode: (await brain.settings().catch(() => ({}))).responderMode || 'SERVER', features: features(), ffmpeg: voice.available() });
+
+let lastCheck = 0;
+async function probe(name, fn) {
+  const t = Date.now();
+  try { const detail = await fn(); return { name, status: 'ok', ms: Date.now() - t, detail: detail || '' }; }
+  catch (e) { return { name, status: 'error', ms: Date.now() - t, detail: config.redact(String(e.message || e)).slice(0, 160) }; }
+}
+async function activeCheck() {
+  if (Date.now() - lastCheck < 10000) throw fail(429, 'try later');
+  lastCheck = Date.now();
+  const gemini = require('./gemini');
+  const checks = await Promise.all([
+    probe('bale', async () => `@${(await bale.getMe()).username || ''}`),
+    probe('gemini', async () => { await gemini.quick('فقط بنویس: سالم', 'سلام'); }),
+    probe('cloud', async () => { await cloud.list('sales_settings'); }),
+    probe('voice', async () => { if (!voice.available()) throw new Error('ffmpeg یا کلید Gemini موجود نیست'); }),
+  ]);
+  return { ok: true, checkedAt: iso(), checks };
+}
 const iso = () => new Date().toISOString();
 const isChat = v => /^-?\d{1,20}$/.test(String(v || ''));
 
@@ -1104,6 +1240,7 @@ async function sendOne(b) {
     if (!text.trim()) throw fail(400, 'empty text');
     result = await bale.sendMessage(chatId, text);
   }
+  metrics.inc('messagesOut');
   await crm.logMessage({ id: recId, chatId, messageId: result.message_id, key: `msgop:${opId}`, text, mediaId: b.mediaId || null, fromSeller: true, replySource: source }).catch(e => console.error(config.redact(e.message)));
   return { ok: true, messageId: result.message_id, sentAt: iso() };
 }
@@ -1126,6 +1263,7 @@ async function runBroadcast(id, rec, customers, media, ms) {
     await sleep(ms);
   }
   j.status = j.deliveredCount === 0 ? 'FAILED' : j.failedCount ? 'PARTIAL' : 'SENT';
+  metrics.inc('broadcasts');
   await cloud.put('broadcasts', id, { ...rec, deliveredCount: j.deliveredCount, failedCount: j.failedCount, status: j.status }).catch(e => console.error(config.redact(e.message)));
   setTimeout(() => jobs.delete(id), 3600000);
 }
@@ -1185,13 +1323,16 @@ async function route(req, res) {
       return send(res, 200, { ok: true, status: 'ok', version: '3', features: features(), botRunning: Boolean(config.runtime.running && !config.runtime.paused), uptime: `${Math.floor(process.uptime() / 60)}m` });
     }
     if (m === 'GET' && path === '/api/sync') {
+      metrics.appSync('pull');
       const out = await cloud.pull(url.searchParams.get('cursor') || '0', 200);
       return send(res, 200, { ok: true, cursor: String(out.cursor), hasMore: Boolean(out.hasMore), changes: out.changes || [] });
     }
     if (m === 'POST' && path === '/api/sync') {
       const b = await readJson(req);
       if (!Array.isArray(b.ops) || b.ops.length > 200) throw fail(400, 'bad ops');
-      return send(res, 200, { ok: true, results: await cloud.push(b.ops, 'phone') });
+      const results = await cloud.push(b.ops, 'phone');
+      metrics.appSync('push', results.filter(r => r.status === 'conflict').length, b.ops.length);
+      return send(res, 200, { ok: true, results });
     }
     if (m === 'POST' && path === '/api/media') {
       const { buf, mime } = await readFile(req);
@@ -1209,6 +1350,8 @@ async function route(req, res) {
     if (m === 'POST' && path === '/api/broadcasts') return send(res, 200, await startBroadcast(await readJson(req)));
     const bc = path.match(/^\/api\/broadcasts\/([^/]{1,100})$/);
     if (m === 'GET' && bc) return send(res, 200, await broadcastState(decodeURIComponent(bc[1])));
+    if (m === 'GET' && path === '/api/admin/overview') return send(res, 200, { ok: true, ...metrics.overview(await serverInfo()) });
+    if (m === 'POST' && path === '/api/admin/check') return send(res, 200, await activeCheck());
     if (m === 'GET' && path === '/api/orders') return send(res, 200, { ok: true, orders: await legacyOrders() });
     if (m === 'GET' && path === '/api/stats') return send(res, 200, { ok: true, ...(await cloud.stats()), botRunning: Boolean(config.runtime.running && !config.runtime.paused) });
 
@@ -1232,7 +1375,7 @@ async function route(req, res) {
     return send(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     console.error(config.redact(e.message));
-    return send(res, [400, 404, 413].includes(e.code) ? e.code : 502, { ok: false, error: [400, 404, 413].includes(e.code) ? e.message : 'request failed' });
+    return send(res, [400, 404, 413, 429].includes(e.code) ? e.code : 502, { ok: false, error: [400, 404, 413, 429].includes(e.code) ? e.message : 'request failed' });
   }
 }
 
@@ -1250,10 +1393,11 @@ const voice = require('./voice');
 const { generate, transcribe } = require('./gemini');
 const admin = require('./admin');
 const orders = require('./orders');
+const metrics = require('./metrics');
 
 const chats = new Map();
 const FALLBACK = 'پیام شما رسید. همکار ما به‌زودی پاسخ می‌دهد.';
-const log = e => console.error(config.redact(e.message || e));
+const log = e => { console.error(config.redact(e.message || e)); metrics.error('bot', e); };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function chatState(id) {
@@ -1264,7 +1408,7 @@ function chatState(id) {
   return state;
 }
 const senderOf = m => ({ senderName: [m.from?.first_name, m.from?.last_name].filter(Boolean).join(' '), senderUsername: m.from?.username || '' });
-const outLog = (chatId, result, text, source, extra = {}) => crm.logMessage({ chatId, messageId: result?.message_id || 0, key: `out:${chatId}:${result?.message_id || Date.now()}`, text, fromSeller: true, autoReplied: true, replySource: source, ...extra }).catch(log);
+const outLog = (chatId, result, text, source, extra = {}) => metrics.inc('messagesOut') || crm.logMessage({ chatId, messageId: result?.message_id || 0, key: `out:${chatId}:${result?.message_id || Date.now()}`, text, fromSeller: true, autoReplied: true, replySource: source, ...extra }).catch(log);
 
 const orderButton = { inline_keyboard: [[{ text: '🧾 ثبت سفارش', callback_data: 'ord:start' }]] };
 function mainButtons() {
@@ -1291,6 +1435,7 @@ async function applyRule(m, s, rule) {
   if (rule.mediaId) { const f = await cloud.mediaGet(rule.mediaId).catch(() => null); if (f) r = await bale.sendPhoto(chatId, f.buf, rule.replyText, { mime: f.mime, ...markup }); }
   else if (/^https:\/\//.test(rule.photoUrl || '')) r = await bale.sendPhoto(chatId, rule.photoUrl, rule.replyText, markup).catch(() => null);
   if (!r) r = await bale.sendMessage(chatId, rule.replyText, markup);
+  metrics.inc('ruleReplies');
   await outLog(chatId, r, rule.replyText, 'AUTO_RULE', { matchedRuleTitle: rule.title });
 }
 
@@ -1305,6 +1450,7 @@ async function handleCustomer(m, viaVoice) {
   state.times.push(now);
   if (text.length > config.maxInput) return bale.sendMessage(id, 'پیام خیلی طولانی است. لطفاً کوتاه‌تر بنویسید.');
 
+  metrics.inc('messagesIn');
   const [s, vs] = await Promise.all([brain.settings().catch(() => ({})), brain.voiceSettings().catch(() => ({}))]);
   const cfg = s;
   crm.logMessage({ chatId: id, messageId: m.message_id, key: `${id}:${m.message_id}`, text, ...senderOf(m), date: m.date, voiceFileId: m.voice?.file_id, voiceDurationSec: m.voice?.duration || 0 }).catch(log);
@@ -1324,8 +1470,9 @@ async function handleCustomer(m, viaVoice) {
   try {
     reply = await generate(turns);
     ok = true;
+    metrics.inc('aiReplies');
     state.history = [...turns, { role: 'model', parts: [{ text: reply }] }].slice(-config.historyTurns);
-  } catch (e) { log(e); }
+  } catch (e) { metrics.inc('aiFailures'); log(e); }
 
   const products = await brain.allProducts().catch(() => []);
   const hit = ok ? brain.mentions(`${text}\n${reply}`, products)[0] : null;
@@ -1338,13 +1485,14 @@ async function handleCustomer(m, viaVoice) {
 
   if (hit && cfg.smartCatalogPhotoReplyEnabled && (hit.mediaId || hit.imageUrl) && now - (state.photos.get(hit.title) || 0) > 30 * 60000) {
     state.photos.set(hit.title, now);
+    metrics.inc('photos');
     await sendPhotoFor(id, hit, hit.title).catch(log);
   }
   if (ok && vs.autoVoiceReplyEnabled && voice.available() && reply.length <= 700) {
     try {
       const v = await voice.synthesize(reply, vs);
-      if (v) { const vr = await bale.sendVoice(id, v.buf, v.duration); await outLog(id, vr, reply, 'VOICE'); }
-    } catch (e) { log(e); }
+      if (v) { const vr = await bale.sendVoice(id, v.buf, v.duration); metrics.inc('voiceReplies'); await outLog(id, vr, reply, 'VOICE'); }
+    } catch (e) { metrics.inc('voiceFailures'); log(e); }
   }
   if (hit) crm.scheduleFollowup(m.from, id, hit.title, cfg).catch(log);
 }
@@ -1430,6 +1578,7 @@ async function main() {
   if (!config.token || !config.geminiKey) return log('BALE_TOKEN or GEMINI_API_KEY is missing');
   console.log('bot started');
   config.runtime.running = true;
+  try { require('./site-monitor.js').start({ config, bale, gemini: require('./gemini'), admin }); } catch (e) { log(e); } // ناظر سایت (فایل جدا)
   setInterval(() => crm.followupTick().catch(log), 60000);
   let offset = 0;
   for (;;) {
