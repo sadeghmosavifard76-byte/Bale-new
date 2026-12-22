@@ -4,23 +4,24 @@
 // تنها استثنا (اختیاری و پیش‌فرض خاموش): اگر SITE_USER و SITE_PASS بگذارید، برای تست ورود یک‌بار فرم ورود حساب آزمایشی فقط‌خواندنی ارسال می‌شود.
 //
 // تنظیمات (همه متغیر محیطی؛ هیچ رمزی در کد نیست):
-//   SITE_URL            آدرس سایت (پیش‌فرض https://emperatorcharm.ir)
+//   SITE_URL            آدرس سایت (پیش‌فرض https://emperor-leather.weblines.ir)
 //   SITE_PAGES          صفحه‌ها: هر خط «مسیر|کلمهٔ کلیدی|نام» (کلمه و نام اختیاری). جداکننده خط یا ;
 //   SITE_SLOW_MS        آستانهٔ کندی (پیش‌فرض 3000)
 //   SITE_REPORT_HOUR    ساعت گزارش روزانه به وقت تهران (پیش‌فرض 9)
 //   SITE_CHECK_EVERY_MIN فاصلهٔ بررسی‌ها (پیش‌فرض 15)
-//   SITE_USER / SITE_PASS  حساب آزمایشی فقط‌خواندنی (اختیاری)
+//   MONITOR_KEY         کلید ناظر که از داخل پنل ساخته می‌شود (فقط تعداد سفارش‌ها و مشتریان را می‌خواند)
+//   SITE_DOMAIN_CHECK=0 بررسی انقضای دامنه را خاموش می‌کند (برای دامنه weblines.ir خودکار خاموش است)
 //   SITE_MONITOR=0      خاموش کردن کامل
 
 const tls = require('tls');
 const net = require('net');
 
 const env = process.env;
-const DEFAULT_PAGES = '/||صفحهٔ اصلی\n/shop/||فروشگاه\n/cart/||سبد خرید\n/checkout/||پرداخت'; // بدون کلمهٔ کلیدی تا هشدار اشتباه نسازد؛ با SITE_PAGES اضافه کنید
+const DEFAULT_PAGES = '/|امپراطور پنل|صفحهٔ اصلی پنل\n/api/v1/health||سلامت سرور'; // بدون کلمهٔ کلیدی تا هشدار اشتباه نسازد؛ با SITE_PAGES اضافه کنید
 const clampInt = (v, lo, hi, d) => { const n = Math.round(Number(v)); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
 
 function readConfig() {
-  const raw = (env.SITE_URL || 'https://emperatorcharm.ir').trim().replace(/\/+$/, '');
+  const raw = (env.SITE_URL || 'https://emperor-leather.weblines.ir').trim().replace(/\/+$/, '');
   let url;
   try { url = new URL(raw); } catch (e) { return { error: 'SITE_URL نامعتبر است' }; }
   const insecureOk = env.SITE_ALLOW_INSECURE === '1'; // فقط برای تست
@@ -36,7 +37,8 @@ function readConfig() {
     reportHour: clampInt(env.SITE_REPORT_HOUR, 0, 23, 9),
     everyMin: clampInt(env.SITE_CHECK_EVERY_MIN, 5, 240, 15),
     sslWarnDays: clampInt(env.SITE_SSL_WARN_DAYS, 1, 90, 14), domainWarnDays: 30,
-    user: env.SITE_USER || '', pass: env.SITE_PASS || '',
+    key: String(env.MONITOR_KEY || '').trim(),
+    domainCheck: env.SITE_DOMAIN_CHECK !== '0' && !/(^|\.)weblines\.ir$/.test(url.hostname),
   };
 }
 
@@ -49,7 +51,7 @@ async function checkPage(cfg, page) {
     const body = (await res.text()).slice(0, 2_000_000);
     out.ms = Date.now() - t0; out.status_code = res.status; out.bytes = Buffer.byteLength(body);
     if (!res.ok) out.detail = `کد وضعیت ${res.status}`;
-    else if (out.bytes < 500) out.detail = 'صفحه تقریباً خالی است';
+    else if (out.bytes < 500 && !page.path.startsWith('/api/')) out.detail = 'صفحه تقریباً خالی است';
     else if (page.keyword && !body.includes(page.keyword)) out.detail = `متن کلیدی «${page.keyword}» پیدا نشد`;
     else out.ok = true;
   } catch (e) {
@@ -109,30 +111,23 @@ async function checkDomain(cfg) {
   return out;
 }
 
-// تست ورود با حساب آزمایشی (اختیاری). رمز هرگز در خروجی نمی‌آید.
-async function checkLogin(cfg) {
-  const out = { target: 'login', kind: 'login', ok: false, status_code: null, ms: null, bytes: null, detail: '' };
+// بررسی عمیق پنل با «کلید ناظر». فقط تعداد سفارش‌ها و مشتریان خوانده می‌شود؛ کلید هرگز در خروجی نمی‌آید.
+async function checkPanel(cfg) {
+  const out = { target: 'panel', kind: 'panel', ok: false, status_code: null, ms: null, bytes: null, detail: '', orders: null, customers: null };
   const t0 = Date.now();
-  const scrub = s => String(s).split(cfg.pass).join('***').split(cfg.user).join('***').slice(0, 120);
   try {
-    const jar = new Map();
-    const store = res => (res.headers.getSetCookie?.() || []).forEach(c => { const [kv] = c.split(';'); const i = kv.indexOf('='); if (i > 0) jar.set(kv.slice(0, i).trim(), kv.slice(i + 1)); });
-    const cookie = () => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
-    const opts = (extra = {}) => ({ redirect: 'manual', signal: AbortSignal.timeout(15000), ...extra, headers: { 'User-Agent': 'EmperorSiteMonitor/1.0', Cookie: cookie(), ...(extra.headers || {}) } });
-    jar.set('wordpress_test_cookie', 'WP Cookie check');
-    store(await fetch(`${cfg.base}/wp-login.php`, opts()));
-    const form = new URLSearchParams({ log: cfg.user, pwd: cfg.pass, 'wp-submit': 'Log In', redirect_to: `${cfg.base}/my-account/`, testcookie: '1' });
-    const res = await fetch(`${cfg.base}/wp-login.php`, opts({ method: 'POST', body: form, headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }));
-    store(res);
-    const logged = [...jar.keys()].some(k => k.startsWith('wordpress_logged_in'));
-    if (!logged) out.detail = 'ورود حساب آزمایشی ناموفق بود';
+    const res = await fetch(`${cfg.base}/api/v1/monitor/summary`, { headers: { 'x-monitor-key': cfg.key, 'User-Agent': 'EmperorSiteMonitor/1.0' }, signal: AbortSignal.timeout(15000) });
+    out.status_code = res.status;
+    if (res.status === 401) out.detail = 'کلید ناظر نامعتبر یا ابطال شده است';
+    else if (res.status === 429) out.detail = 'محدودیت تعداد درخواست؛ بعداً دوباره بررسی می‌شود';
+    else if (!res.ok) out.detail = `کد وضعیت ${res.status}`;
     else {
-      const acc = await fetch(`${cfg.base}/my-account/`, opts());
-      out.status_code = acc.status;
-      out.ok = acc.status === 200;
-      out.detail = out.ok ? 'ورود موفق' : `صفحهٔ حساب کد ${acc.status} داد`;
+      const j = await res.json();
+      out.orders = Number(j.orders); out.customers = Number(j.customers);
+      out.ok = Number.isFinite(out.orders) && out.orders > 0;
+      out.detail = out.ok ? `${out.orders} سفارش، ${out.customers} مشتری` : 'تعداد سفارش‌ها صفر یا نامعتبر است';
     }
-  } catch (e) { out.detail = scrub(`خطا: ${e.message}`); }
+  } catch (e) { out.detail = `خطا: ${String(e.cause?.code || e.message).replace(cfg.key, '***').slice(0, 100)}`; }
   out.ms = Date.now() - t0;
   return out;
 }
@@ -172,10 +167,10 @@ function buildReport(cfg, run, daily) {
     '',
   ];
   for (const r of run.filter(x => x.kind === 'page')) lines.push(`${r.ok ? (r.ms > cfg.slowMs ? '🐢' : '✅') : '❌'} ${r.name || r.target}: ${r.ok ? `${fa(r.ms)}ms` : r.detail}`);
-  const ssl = run.find(r => r.kind === 'ssl'), dom = run.find(r => r.kind === 'domain'), login = run.find(r => r.kind === 'login');
+  const ssl = run.find(r => r.kind === 'ssl'), dom = run.find(r => r.kind === 'domain'), panel = run.find(r => r.kind === 'panel');
   if (ssl) lines.push(`${ssl.ok ? '🔒' : '❌'} SSL: ${ssl.days !== null && ssl.days !== undefined ? `${fa(ssl.days)} روز مانده` : ssl.detail}`);
   if (dom && dom.days !== null && dom.days !== undefined) lines.push(`${dom.ok ? '🌐' : '⚠️'} دامنه: ${fa(dom.days)} روز تا انقضا`);
-  if (login) lines.push(`${login.ok ? '🔑' : '❌'} ورود حساب آزمایشی: ${login.detail}`);
+  if (panel) lines.push(`${panel.ok ? '📊' : '❌'} داده‌های پنل: ${panel.detail}`);
   const avgToday = today?.avg_ms || avg;
   lines.push('', `میانگین سرعت امروز: ${avgToday ? `${fa(avgToday)}ms` : '—'} | ${trend(avgToday, prev?.avg_ms)}`);
   if (today && today.page_checks) lines.push(`دسترس‌پذیری امروز: ${fa(pct(today.page_checks - today.page_fails, today.page_checks))}٪ (${fa(today.page_checks)} بررسی)`);
@@ -200,8 +195,8 @@ function start(ctx) {
   const cfg = readConfig();
   if (cfg.error) return console.error(`site monitor: ${cfg.error}`);
   const store = createStore(config);
-  const log = e => console.error(`site monitor: ${String(e.message || e).split(cfg.pass || '\u0000').join('***')}`);
-  const st = { pages: {}, ssl: { alertedAt: 0 }, domain: { alertedAt: 0 }, login: { fails: 0, alertedAt: 0 }, lastRun: null, lastReportDay: '', lastSsl: 0, lastDomain: 0, lastLogin: 0, running: false, lastManual: 0 };
+  const log = e => console.error(`site monitor: ${String(e.message || e).split(cfg.key || '\u0000').join('***')}`);
+  const st = { pages: {}, ssl: { alertedAt: 0 }, domain: { alertedAt: 0 }, panel: { fails: 0, alertedAt: 0, lastOrders: null }, lastRun: null, lastReportDay: '', lastSsl: 0, lastDomain: 0, lastPanel: 0, running: false, lastManual: 0 };
   const tehran = () => { const t = new Date(Date.now() + 210 * 60000); return { hour: t.getUTCHours(), day: t.toISOString().slice(0, 10) }; };
   const notify = async text => { for (const id of config.adminIds) await bale.sendMessage(id, text).catch(log); };
 
@@ -213,8 +208,8 @@ function start(ctx) {
       for (const p of cfg.pages) results.push({ ...(await checkPage(cfg, p)), name: p.name });
       const now = Date.now();
       if (full || now - st.lastSsl > 6 * 3600000) { results.push(await checkSsl(cfg)); st.lastSsl = now; }
-      if (full || now - st.lastDomain > 24 * 3600000) { results.push(await checkDomain(cfg)); st.lastDomain = now; }
-      if (cfg.user && cfg.pass && (full || now - st.lastLogin > 3600000)) { results.push(await checkLogin(cfg)); st.lastLogin = now; }
+      if (cfg.domainCheck && (full || now - st.lastDomain > 24 * 3600000)) { results.push(await checkDomain(cfg)); st.lastDomain = now; }
+      if (cfg.key && (full || now - st.lastPanel > 3600000)) { results.push(await checkPanel(cfg)); st.lastPanel = now; }
       st.lastRun = [...results, ...(st.lastRun || []).filter(o => !results.some(r => r.kind === o.kind && (o.kind === 'page' ? r.target === o.target : true)))];
       await alerts(results);
       if (store.enabled()) {
@@ -243,10 +238,16 @@ function start(ctx) {
     if (ssl && !ssl.ok && Date.now() - st.ssl.alertedAt > 3 * 86400000) { st.ssl.alertedAt = Date.now(); await notify(`🔒 مشکل SSL سایت: ${ssl.detail}`); }
     const dom = results.find(x => x.kind === 'domain');
     if (dom && !dom.ok && dom.days !== null && Date.now() - st.domain.alertedAt > 7 * 86400000) { st.domain.alertedAt = Date.now(); await notify(`🌐 دامنه ${fa(dom.days)} روز دیگر منقضی می‌شود. تمدید کنید.`); }
-    const login = results.find(x => x.kind === 'login');
-    if (login) {
-      st.login.fails = login.ok ? 0 : st.login.fails + 1;
-      if (st.login.fails >= 3 && Date.now() - st.login.alertedAt > 12 * 3600000) { st.login.alertedAt = Date.now(); await notify(`🔑 تست ورود حساب آزمایشی ${fa(st.login.fails)} بار پشت‌سرهم ناموفق بود.`); }
+    const panel = results.find(x => x.kind === 'panel');
+    if (panel) {
+      const prev = st.panel.lastOrders;
+      const dropped = panel.ok && prev > 20 && panel.orders < prev * 0.5;
+      st.panel.fails = panel.ok && !dropped ? 0 : st.panel.fails + 1;
+      if (panel.ok) st.panel.lastOrders = Math.max(panel.orders, dropped ? prev : 0) || panel.orders;
+      if (st.panel.fails >= 2 && Date.now() - st.panel.alertedAt > 12 * 3600000) {
+        st.panel.alertedAt = Date.now();
+        await notify(dropped ? `📊 تعداد سفارش‌های پنل ناگهان کم شد (${fa(prev)} → ${fa(panel.orders)}). بررسی کنید.` : `📊 بررسی داده‌های پنل ${fa(st.panel.fails)} بار پشت‌سرهم ناموفق بود: ${panel.detail}`);
+      }
     }
   }
 
@@ -296,8 +297,8 @@ function start(ctx) {
   { const t = tehran(); if (t.hour >= cfg.reportHour) st.lastReportDay = t.day; } // بعد از ری‌استارت گزارش تکراری نفرستد
   setTimeout(() => tick().catch(log), 60000).unref?.();
   setImmediate(() => {});
-  console.log(`site monitor: ${cfg.host} | ${cfg.pages.length} pages | every ${cfg.everyMin}m | report ${cfg.reportHour}:00 Tehran${cfg.user ? ' | login test on' : ''}`);
+  console.log(`site monitor: ${cfg.host} | ${cfg.pages.length} pages | every ${cfg.everyMin}m | report ${cfg.reportHour}:00 Tehran${cfg.key ? ' | panel key on' : ''}`);
   return { runChecks, st };
 }
 
-module.exports = { start, _test: { readConfig, parseWhoisExpiry, rootDomain, buildReport, buildWeekly, checkPage, checkSsl } };
+module.exports = { start, _test: { readConfig, parseWhoisExpiry, rootDomain, buildReport, buildWeekly, checkPage, checkSsl, checkPanel } };
